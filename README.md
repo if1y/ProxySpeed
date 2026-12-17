@@ -32,6 +32,14 @@ docker build -t xray-web-tester .
 docker run --rm -p 8080:8080 xray-web-tester
 ```
 
+启用 Web 访问密码：
+
+```bash
+docker run --rm -p 8080:8080 -e WEB_PASSWORD='your-password' xray-web-tester
+```
+
+页面首次打开会弹出密码输入框；验证通过后密码保存在当前浏览器本地，刷新页面自动解锁。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -41,6 +49,7 @@ docker run --rm -p 8080:8080 xray-web-tester
 | `DEFAULT_TIMEOUT_SEC` | `60` | 单次测试总超时（秒） |
 | `XRAY_LOG_LEVEL` | `warning` | xray 默认日志级别 |
 | `ALLOW_INSECURE_TLS_DEFAULT` | `false` | 是否默认允许不安全 TLS（不建议开启） |
+| `WEB_PASSWORD` | 空 | Web 访问密码；设置后 API 需要 `X-Access-Password`，页面首次打开会弹出密码框，密码保存在浏览器 localStorage |
 
 ## API（无状态）
 

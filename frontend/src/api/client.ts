@@ -1,8 +1,44 @@
 export type ApiResult<T> = T
 
+const PASSWORD_STORAGE_KEY = 'proxyspeed.access.password.v1'
+
+export function getStoredAccessPassword(): string {
+  try {
+    return localStorage.getItem(PASSWORD_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setStoredAccessPassword(password: string): void {
+  try {
+    if (password) localStorage.setItem(PASSWORD_STORAGE_KEY, password)
+    else localStorage.removeItem(PASSWORD_STORAGE_KEY)
+  } catch {
+    // ignore localStorage errors
+  }
+}
+
+export async function verifyAccess(password: string): Promise<{ ok: boolean; required: boolean }> {
+  const res = await fetch('/api/access/verify', {
+    headers: { 'X-Access-Password': password }
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`)
+  return { ok: !!data.ok, required: !!data.required }
+}
+
+function accessHeaders(extra?: HeadersInit): HeadersInit {
+  const headers = new Headers(extra || {})
+  const pwd = getStoredAccessPassword()
+  if (pwd) headers.set('X-Access-Password', pwd)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  return headers
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    headers: accessHeaders(init?.headers),
     ...init
   })
   const text = await res.text()
@@ -59,7 +95,7 @@ export async function runTestStream(
 ): Promise<void> {
   const res = await fetch('/api/test/stream', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: accessHeaders(),
     body: JSON.stringify({ config, options }),
     signal,
   })

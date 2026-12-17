@@ -1,9 +1,12 @@
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
+import hmac
+import os
+
+from fastapi import FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from api.parse import router as parse_router
@@ -12,17 +15,42 @@ from api.schema import router as schema_router
 
 app = FastAPI(title="Xray Web Tester", version="0.1.0")
 
+WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "").strip()
+ACCESS_HEADER = "x-access-password"
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["*", ACCESS_HEADER],
 )
 
-app.include_router(schema_router, prefix="/api")
-app.include_router(parse_router, prefix="/api")
-app.include_router(test_router, prefix="/api")
+
+def _password_ok(value: str | None) -> bool:
+    if not WEB_PASSWORD:
+        return True
+    if not value:
+        return False
+    return hmac.compare_digest(value, WEB_PASSWORD)
+
+
+@app.middleware("http")
+async def access_password_middleware(request: Request, call_next):
+    path = request.url.path
+    # static/index and auth endpoints are always reachable; API endpoints require the header.
+    if path.startswith("/api/") and path != "/api/access/verify":
+        if not _password_ok(request.headers.get(ACCESS_HEADER)):
+            return JSONResponse(
+                status_code=401,
+                content={"ok": False, "error": "WEB_PASSWORD_REQUIRED", "errorStage": "UNAUTHORIZED"},
+            )
+    return await call_next(request)
+
+
+@app.get("/api/access/verify")
+async def verify_access(x_access_password: str | None = Header(default=None, alias=ACCESS_HEADER)):
+    return {"ok": _password_ok(x_access_password), "required": bool(WEB_PASSWORD)}
 
 
 @app.get("/api/health")
@@ -30,7 +58,12 @@ async def health():
     from core.xray_runner import get_xray_version
 
     version = await get_xray_version()
-    return {"ok": True, "xrayVersion": version}
+    return {"ok": True, "xrayVersion": version, "accessRequired": bool(WEB_PASSWORD)}
+
+
+app.include_router(schema_router, prefix="/api")
+app.include_router(parse_router, prefix="/api")
+app.include_router(test_router, prefix="/api")
 
 
 # Serve frontend static files if built

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { getSchemas, health, parseLink, runTestStream, validateConfig } from './api/client'
+import { getSchemas, getStoredAccessPassword, health, parseLink, runTestStream, setStoredAccessPassword, validateConfig, verifyAccess } from './api/client'
 
 type AnyObj = Record<string, any>
 
@@ -73,6 +73,13 @@ const showNodeModal = ref(false)
 const showSettingsModal = ref(false)
 const busy = ref(false)
 const controller = ref<AbortController | null>(null)
+
+// web access password
+const accessRequired = ref(false)
+const accessUnlocked = ref(false)
+const accessInput = ref('')
+const accessError = ref('')
+const checkingAccess = ref(true)
 
 const parseInput = ref('')
 const parseMsg = ref<{ type: 'ok' | 'warn' | 'error'; text: string } | null>(null)
@@ -335,7 +342,33 @@ function cancelTest() {
   phaseText.value = '已取消'
 }
 
-onMounted(async () => {
+async function submitAccess() {
+  accessError.value = ''
+  checkingAccess.value = true
+  try {
+    const res = await verifyAccess(accessInput.value.trim())
+    accessRequired.value = res.required
+    if (!res.required || res.ok) {
+      setStoredAccessPassword(accessInput.value.trim())
+      accessUnlocked.value = true
+    } else {
+      accessError.value = '访问密码不正确，请重新输入。'
+    }
+  } catch (e: any) {
+    accessError.value = e?.message || '验证失败'
+  } finally {
+    checkingAccess.value = false
+  }
+}
+
+function changeAccessPassword() {
+  setStoredAccessPassword('')
+  accessInput.value = ''
+  accessUnlocked.value = false
+  accessRequired.value = true
+}
+
+async function loadApp() {
   ensureFormByProtocol()
   const [s, h] = await Promise.allSettled([getSchemas(), health()])
   if (s.status === 'fulfilled') {
@@ -343,13 +376,33 @@ onMounted(async () => {
     if (s.value?.defaults?.options?.downloadUrl && !localStorage.getItem(STORAGE_SETTINGS)) {
       Object.assign(settings, clone(s.value.defaults.options))
     }
+  } else if ((s.reason as any)?.message?.includes('WEB_PASSWORD_REQUIRED')) {
+    accessRequired.value = true
+    accessUnlocked.value = false
   }
-  if (h.status === 'fulfilled') healthInfo.value = h.value
+  if (h.status === 'fulfilled') {
+    healthInfo.value = h.value
+    accessRequired.value = !!h.value?.accessRequired
+  }
+}
+
+onMounted(async () => {
+  const stored = getStoredAccessPassword()
+  const probe = await verifyAccess(stored).catch(() => ({ ok: false, required: true }))
+  checkingAccess.value = false
+  accessRequired.value = probe.required
+  if (!probe.required || probe.ok) {
+    accessUnlocked.value = true
+    await loadApp()
+  } else {
+    accessInput.value = stored
+    accessUnlocked.value = false
+  }
 })
 </script>
 
 <template>
-  <div class="page">
+  <div v-if="accessUnlocked" class="page">
     <div class="topbar">
       <div class="brand">
         <div class="brand-mark"></div>
@@ -364,6 +417,7 @@ onMounted(async () => {
         </span>
         <button class="btn icon-btn" @click="openNodeModal">⚙ 配置节点</button>
         <button class="btn icon-btn" @click="showSettingsModal = true">⚙ 设置</button>
+        <button v-if="accessRequired" class="btn ghost icon-btn" @click="changeAccessPassword">切换密码</button>
       </div>
     </div>
 
@@ -636,6 +690,30 @@ onMounted(async () => {
           <button class="btn primary" @click="saveSettingsAndClose">保存设置</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- access password modal -->
+  <div v-if="accessRequired && !accessUnlocked" class="modal-mask">
+    <div class="modal sm">
+      <div class="modal-hd">
+        <h3>Web 访问密码</h3>
+      </div>
+      <form @submit.prevent="submitAccess">
+        <div class="modal-bd">
+          <div class="msg">此页面受访问密码保护。请输入 Docker 环境变量 <code>WEB_PASSWORD</code> 设置的密码。</div>
+          <div class="grid" style="margin-top:14px;">
+            <div class="field full">
+              <label>访问密码</label>
+              <input v-model="accessInput" type="password" autocomplete="current-password" autofocus placeholder="输入访问密码" />
+            </div>
+          </div>
+          <div v-if="accessError" class="msg error" style="margin-top:12px;">{{ accessError }}</div>
+        </div>
+        <div class="modal-ft">
+          <button class="btn primary" type="submit" :disabled="checkingAccess">{{ checkingAccess ? '验证中...' : '进入' }}</button>
+        </div>
+      </form>
     </div>
   </div>
 </template>
