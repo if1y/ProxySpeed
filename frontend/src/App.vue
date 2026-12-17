@@ -676,26 +676,33 @@ onMounted(async () => {
     </div>
   </div>
 
-  <!-- access password modal -->
-  <div v-if="accessRequired && !accessUnlocked" class="modal-mask">
-    <div class="modal sm">
-      <div class="modal-hd">
-        <h3>Web 访问密码</h3>
+  <!-- access password screen -->
+  <div v-if="accessRequired && !accessUnlocked" class="lock-screen">
+    <div class="lock-card">
+      <div class="lock-brand">
+        <div class="brand-mark lock-mark"></div>
+        <div>
+          <h1>ProxySpeed</h1>
+          <p>节点测速</p>
+        </div>
       </div>
-      <form @submit.prevent="submitAccess">
-        <div class="modal-bd">
-          <div class="msg">请输入访问密码。</div>
-          <div class="grid" style="margin-top:14px;">
-            <div class="field full">
-              <label>访问密码</label>
-              <input v-model="accessInput" type="password" autocomplete="current-password" autofocus placeholder="输入访问密码" />
-            </div>
-          </div>
-          <div v-if="accessError" class="msg error" style="margin-top:12px;">{{ accessError }}</div>
+      <form class="lock-form" @submit.prevent="submitAccess">
+        <label for="access-password">访问密码</label>
+        <div class="lock-input-wrap">
+          <input
+            id="access-password"
+            v-model="accessInput"
+            type="password"
+            autocomplete="current-password"
+            autofocus
+            placeholder="输入访问密码"
+          />
         </div>
-        <div class="modal-ft">
-          <button class="btn primary" type="submit" :disabled="checkingAccess">{{ checkingAccess ? '验证中...' : '进入' }}</button>
-        </div>
+        <div v-if="accessError" class="lock-error">{{ accessError }}</div>
+        <button class="btn primary lock-submit" type="submit" :disabled="checkingAccess">
+          {{ checkingAccess ? '验证中...' : '进入 ProxySpeed' }}
+        </button>
+        <p v-if="!checkingAccess" class="lock-hint">密码保存在此浏览器本地，刷新自动进入</p>
       </form>
     </div>
   </div>
