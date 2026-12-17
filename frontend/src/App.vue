@@ -407,7 +407,7 @@ onMounted(async () => {
       <div class="brand">
         <div class="brand-mark"></div>
         <div>
-          <h1>Xray Web Tester</h1>
+          <h1>ProxySpeed</h1>
           <p>临时节点测速 · 不保存服务器数据</p>
         </div>
       </div>

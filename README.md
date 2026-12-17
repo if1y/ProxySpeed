@@ -1,4 +1,4 @@
-# Xray Web Tester (ProxySpeed)
+# ProxySpeed
 
 一个可通过 Docker 一键运行的临时 Xray 节点测速 Web 工具。它作为 `xray-core` 客户端连接目标代理节点，测试连通性、延迟和下载速度。
 
@@ -28,14 +28,14 @@ docker run --rm -p 8080:8080 ghcr.io/<owner>/<repo>:latest
 ### 本地构建
 
 ```bash
-docker build -t xray-web-tester .
-docker run --rm -p 8080:8080 xray-web-tester
+docker build -t proxyspeed .
+docker run --rm -p 8080:8080 proxyspeed
 ```
 
 启用 Web 访问密码：
 
 ```bash
-docker run --rm -p 8080:8080 -e WEB_PASSWORD='your-password' xray-web-tester
+docker run --rm -p 8080:8080 -e WEB_PASSWORD='your-password' proxyspeed
 ```
 
 页面首次打开会弹出密码输入框；验证通过后密码保存在当前浏览器本地，刷新页面自动解锁。

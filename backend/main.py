@@ -13,7 +13,7 @@ from api.parse import router as parse_router
 from api.test import router as test_router
 from api.schema import router as schema_router
 
-app = FastAPI(title="Xray Web Tester", version="0.1.0")
+app = FastAPI(title="ProxySpeed", version="0.1.0")
 
 WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "").strip()
 ACCESS_HEADER = "x-access-password"
