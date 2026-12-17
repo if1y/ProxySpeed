@@ -119,7 +119,6 @@ const securityLabel = computed(() => {
   const label = (schemas.value?.securities || []).find((s: AnyObj) => s.value === form.streamSettings?.security)?.label
   return label || form.streamSettings?.security || '-'
 })
-const nodeConfigured = computed(() => !!form.address && (!!form.settings?.id || !!form.settings?.password))
 
 function fmtBytes(n: number | null | undefined): string {
   if (n == null) return '-'
@@ -406,10 +405,7 @@ onMounted(async () => {
     <div class="topbar">
       <div class="brand">
         <div class="brand-mark"></div>
-        <div>
-          <h1>ProxySpeed</h1>
-          <p>临时节点测速 · 不保存服务器数据</p>
-        </div>
+        <h1>ProxySpeed</h1>
       </div>
       <div class="top-actions">
         <span class="badge" :class="healthInfo?.xrayVersion ? 'ok' : 'warn'">
@@ -485,7 +481,7 @@ onMounted(async () => {
           <div v-if="errorMsg" class="msg error" style="margin-top:14px;">{{ errorMsg }}</div>
 
           <details v-if="result" class="log-box">
-            <summary class="small" style="cursor:pointer;">查看详细结果与 xray 日志</summary>
+            <summary class="small" style="cursor:pointer;">详细结果</summary>
             <div v-if="result.warnings?.length" class="msg warn" style="margin-top:10px;">
               <div v-for="(w, i) in result.warnings" :key="i">{{ w }}</div>
             </div>
@@ -520,22 +516,9 @@ onMounted(async () => {
             <span class="k">安全</span>
             <span class="v">{{ securityLabel }}</span>
           </div>
-          <div class="node-row">
-            <span class="k">配置状态</span>
-            <span class="v">
-              <span class="badge" :class="nodeConfigured ? 'ok' : 'warn'">{{ nodeConfigured ? '已配置' : '待完善' }}</span>
-            </span>
-          </div>
-          <div class="hr"></div>
-          <div class="small">
-            节点配置与测速设置保存在此浏览器中，刷新后自动恢复；不会上传到服务器。
-          </div>
-          <button class="btn ghost" @click="resetAll">清除本地保存</button>
         </div>
       </section>
     </div>
-
-    <div class="footer-note">临时模式：测试进程与配置仅在本次请求中存在 · 测速结果仅供估算参考</div>
 
     <!-- node config modal -->
     <div v-if="showNodeModal" class="modal-mask" @click.self="showNodeModal = false">
@@ -683,9 +666,9 @@ onMounted(async () => {
               </select>
             </div>
           </div>
-          <div class="msg warn" style="margin-top:14px;">默认下载目标：<code>http://cachefly.cachefly.net/100mb.test</code>。测速会下载完整个文件，不限制最大数据量；进程与配置不会保存。</div>
         </div>
         <div class="modal-ft">
+          <button class="btn ghost" @click="resetAll">重置本地数据</button>
           <button class="btn ghost" @click="showSettingsModal = false">取消</button>
           <button class="btn primary" @click="saveSettingsAndClose">保存设置</button>
         </div>
@@ -701,7 +684,7 @@ onMounted(async () => {
       </div>
       <form @submit.prevent="submitAccess">
         <div class="modal-bd">
-          <div class="msg">此页面受访问密码保护。请输入 Docker 环境变量 <code>WEB_PASSWORD</code> 设置的密码。</div>
+          <div class="msg">请输入访问密码。</div>
           <div class="grid" style="margin-top:14px;">
             <div class="field full">
               <label>访问密码</label>
