@@ -109,11 +109,11 @@ class NodeConfig(BaseModel):
 
 class TestOptions(BaseModel):
     connectivityUrl: str = "https://cp.cloudflare.com/generate_204"
-    downloadUrl: str = "https://speed.cloudflare.com/__down?bytes=10000000"
+    downloadUrl: str = "http://cachefly.cachefly.net/100mb.test"
     runs: int = Field(default=3, ge=1, le=10)
-    timeoutSec: int = Field(default=30, ge=5, le=120)
-    downloadMaxBytes: int = Field(default=20 * 1024 * 1024, ge=1024, le=200 * 1024 * 1024)
-    downloadMaxSeconds: int = Field(default=10, ge=2, le=60)
+    timeoutSec: int = Field(default=3600, ge=5, le=3600)
+    downloadMaxBytes: int | None = Field(default=None, ge=1024)  # None = download full file
+    downloadMaxSeconds: int | None = Field(default=None, ge=2)    # None = no time cap
     includeUpload: bool = False  # MVP default off (not implemented as real upload target)
     logLevel: str = Field(default="warning")
 

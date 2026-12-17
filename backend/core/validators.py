@@ -256,4 +256,18 @@ def validate_test_options(options: dict[str, Any]) -> list[str]:
     for field in ("connectivityUrl", "downloadUrl"):
         url = str(options.get(field) or "")
         errors.extend(validate_http_url(url, field))
+    runs = options.get("runs", 3)
+    try:
+        runs_i = int(runs)
+        if runs_i < 1 or runs_i > 20:
+            errors.append("runs must be between 1 and 20")
+    except Exception:
+        errors.append("runs must be an integer")
+    timeout = options.get("timeoutSec", 300)
+    try:
+        t = int(timeout)
+        if t < 5 or t > 3600:
+            errors.append("timeoutSec must be between 5 and 3600")
+    except Exception:
+        errors.append("timeoutSec must be an integer")
     return errors

@@ -1,23 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { generateConfig, getSchemas, health, parseLink, runTest, validateConfig } from './api/client'
+import { getSchemas, health, parseLink, runTestStream, validateConfig } from './api/client'
 
 type AnyObj = Record<string, any>
 
-const loading = ref(false)
-const schemas = ref<AnyObj | null>(null)
-const healthInfo = ref<AnyObj | null>(null)
-const parseInput = ref('')
-const parseMsg = ref<{ type: 'ok' | 'warn' | 'error'; text: string } | null>(null)
-const parseWarnings = ref<string[]>([])
-const testResult = ref<AnyObj | null>(null)
-const generatedConfig = ref<AnyObj | null>(null)
-const validation = ref<AnyObj | null>(null)
-const busy = ref(false)
-
-function clone<T>(v: T): T {
-  return JSON.parse(JSON.stringify(v))
-}
+const STORAGE_CONFIG = 'proxyspeed.config.v1'
+const STORAGE_SETTINGS = 'proxyspeed.settings.v1'
 
 const defaultConfig: AnyObj = {
   name: '',
@@ -39,71 +27,16 @@ const defaultConfig: AnyObj = {
   mux: { enabled: false, concurrency: 8 }
 }
 
-const defaultOptions: AnyObj = {
+const defaultSettings: AnyObj = {
   connectivityUrl: 'https://cp.cloudflare.com/generate_204',
-  downloadUrl: 'https://speed.cloudflare.com/__down?bytes=10000000',
+  downloadUrl: 'http://cachefly.cachefly.net/100mb.test',
   runs: 3,
-  timeoutSec: 30,
-  downloadMaxBytes: 20971520,
-  downloadMaxSeconds: 10,
-  includeUpload: false,
+  timeoutSec: 3600,
   logLevel: 'warning'
 }
 
-const form = reactive<AnyObj>(clone(defaultConfig))
-const options = reactive<AnyObj>(clone(defaultOptions))
-
-const protocol = computed(() => form.protocol)
-const network = computed(() => form.streamSettings?.network || 'tcp')
-const security = computed(() => form.streamSettings?.security || 'none')
-
-function ensurePath(path: string, fallback: any) {
-  const parts = path.split('.')
-  let cur: any = form
-  for (let i = 0; i < parts.length - 1; i++) {
-    const p = parts[i]
-    if (cur[p] == null || typeof cur[p] !== 'object') cur[p] = {}
-    cur = cur[p]
-  }
-  const last = parts[parts.length - 1]
-  if (cur[last] === undefined) cur[last] = fallback
-}
-
-function normalizeFormByProtocol() {
-  const p = form.protocol
-  if (p === 'vmess') {
-    form.settings = {
-      id: form.settings?.id || '',
-      alterId: Number(form.settings?.alterId ?? 0),
-      security: form.settings?.security || 'auto'
-    }
-  } else if (p === 'vless') {
-    form.settings = {
-      id: form.settings?.id || '',
-      encryption: form.settings?.encryption || 'none',
-      flow: form.settings?.flow || ''
-    }
-  } else if (p === 'trojan') {
-    form.settings = { password: form.settings?.password || '' }
-  } else if (p === 'shadowsocks') {
-    form.settings = {
-      method: form.settings?.method || 'aes-128-gcm',
-      password: form.settings?.password || '',
-      uot: !!form.settings?.uot
-    }
-  }
-  ensurePath('streamSettings.tlsSettings', clone(defaultConfig.streamSettings.tlsSettings))
-  ensurePath('streamSettings.realitySettings', clone(defaultConfig.streamSettings.realitySettings))
-  ensurePath('streamSettings.wsSettings', clone(defaultConfig.streamSettings.wsSettings))
-  ensurePath('streamSettings.grpcSettings', clone(defaultConfig.streamSettings.grpcSettings))
-  ensurePath('streamSettings.httpupgradeSettings', clone(defaultConfig.streamSettings.httpupgradeSettings))
-  ensurePath('streamSettings.xhttpSettings', clone(defaultConfig.streamSettings.xhttpSettings))
-  ensurePath('streamSettings.tcpSettings', clone(defaultConfig.streamSettings.tcpSettings))
-  ensurePath('mux', clone(defaultConfig.mux))
-}
-
-function onProtocolChange() {
-  normalizeFormByProtocol()
+function clone<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v))
 }
 
 function mergeDeep(target: any, source: any) {
@@ -120,48 +53,147 @@ function mergeDeep(target: any, source: any) {
   return target
 }
 
-function applyConfigToForm(cfg: AnyObj) {
-  const next = clone(defaultConfig)
-  mergeDeep(next, cfg || {})
-  for (const k of Object.keys(form)) delete (form as any)[k]
-  Object.assign(form, next)
-  normalizeFormByProtocol()
+function loadStored<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return clone(fallback)
+    return mergeDeep(clone(fallback), JSON.parse(raw))
+  } catch {
+    return clone(fallback)
+  }
 }
 
-function resetAll() {
-  parseInput.value = ''
+const form = reactive<AnyObj>(loadStored(STORAGE_CONFIG, defaultConfig))
+const settings = reactive<AnyObj>(loadStored(STORAGE_SETTINGS, defaultSettings))
+const draft = reactive<AnyObj>(clone(form))
+const schemas = ref<AnyObj | null>(null)
+const healthInfo = ref<AnyObj | null>(null)
+
+const showNodeModal = ref(false)
+const showSettingsModal = ref(false)
+const busy = ref(false)
+const controller = ref<AbortController | null>(null)
+
+const parseInput = ref('')
+const parseMsg = ref<{ type: 'ok' | 'warn' | 'error'; text: string } | null>(null)
+const parseWarnings = ref<string[]>([])
+
+const validationMsg = ref<{ ok: boolean; text: string } | null>(null)
+
+const phase = ref<'idle' | 'starting' | 'latency' | 'download' | 'done' | 'error'>('idle')
+const phaseText = ref('准备就绪，点击“开始测速”')
+const phaseLive = computed(() => busy.value && (phase.value === 'starting' || phase.value === 'latency' || phase.value === 'download'))
+
+const latency = ref<number | null>(null)
+const jitter = ref<number | null>(null)
+const speedMbps = ref(0)
+const speedMbpsPeak = ref(0)
+const bytesDone = ref(0)
+const totalBytes = ref<number | null>(null)
+const elapsedMs = ref(0)
+const progressPercent = ref(0)
+const result = ref<AnyObj | null>(null)
+const errorMsg = ref('')
+
+const gaugePct = computed(() => {
+  // map 0-200 Mbps to 0-100 gauge arc
+  return Math.max(0, Math.min(100, (speedMbps.value / 200) * 100))
+})
+
+const protocolLabel = computed(() => {
+  const map: AnyObj = { vmess: 'VMess', vless: 'VLESS', trojan: 'Trojan', shadowsocks: 'Shadowsocks' }
+  return map[form.protocol] || form.protocol
+})
+const networkLabel = computed(() => {
+  const label = (schemas.value?.networks || []).find((n: AnyObj) => n.value === form.streamSettings?.network)?.label
+  return label || form.streamSettings?.network || '-'
+})
+const securityLabel = computed(() => {
+  const label = (schemas.value?.securities || []).find((s: AnyObj) => s.value === form.streamSettings?.security)?.label
+  return label || form.streamSettings?.security || '-'
+})
+const nodeConfigured = computed(() => !!form.address && (!!form.settings?.id || !!form.settings?.password))
+
+function fmtBytes(n: number | null | undefined): string {
+  if (n == null) return '-'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+function fmtMs(n: number | null | undefined): string {
+  if (n == null) return '-'
+  return `${Math.round(n)} ms`
+}
+function pretty(v: any) {
+  return JSON.stringify(v, null, 2)
+}
+function saveConfigAndClose() {
+  ensureDraftByProtocol()
+  for (const k of Object.keys(form)) delete form[k]
+  Object.assign(form, clone(draft))
+  localStorage.setItem(STORAGE_CONFIG, JSON.stringify(form))
+  showNodeModal.value = false
+  validationMsg.value = null
+}
+function openNodeModal() {
+  Object.assign(draft, clone(form))
   parseMsg.value = null
   parseWarnings.value = []
-  testResult.value = null
-  generatedConfig.value = null
-  validation.value = null
-  applyConfigToForm(clone(defaultConfig))
-  Object.assign(options, clone(defaultOptions))
+  validationMsg.value = null
+  showNodeModal.value = true
+}
+function saveSettingsAndClose() {
+  localStorage.setItem(STORAGE_SETTINGS, JSON.stringify(settings))
+  showSettingsModal.value = false
+}
+function resetAll() {
+  localStorage.removeItem(STORAGE_CONFIG)
+  localStorage.removeItem(STORAGE_SETTINGS)
+  for (const k of Object.keys(form)) delete form[k]
+  Object.assign(form, clone(defaultConfig))
+  for (const k of Object.keys(settings)) delete settings[k]
+  Object.assign(settings, clone(defaultSettings))
+  for (const k of Object.keys(draft)) delete draft[k]
+  Object.assign(draft, clone(defaultConfig))
+  result.value = null
+  errorMsg.value = ''
+  resetProgress()
 }
 
-async function loadInitial() {
-  loading.value = true
-  try {
-    const [s, h] = await Promise.allSettled([getSchemas(), health()])
-    if (s.status === 'fulfilled') {
-      schemas.value = s.value
-      if (s.value?.defaults?.config) {
-        applyConfigToForm(s.value.defaults.config)
-      }
-      if (s.value?.defaults?.options) {
-        Object.assign(options, clone(defaultOptions), s.value.defaults.options)
-      }
-    }
-    if (h.status === 'fulfilled') healthInfo.value = h.value
-  } finally {
-    loading.value = false
+function ensureByProtocol(target: AnyObj) {
+  const p = target.protocol
+  if (p === 'vmess') {
+    target.settings = { id: target.settings?.id || '', alterId: Number(target.settings?.alterId ?? 0), security: target.settings?.security || 'auto' }
+  } else if (p === 'vless') {
+    target.settings = { id: target.settings?.id || '', encryption: target.settings?.encryption || 'none', flow: target.settings?.flow || '' }
+  } else if (p === 'trojan') {
+    target.settings = { password: target.settings?.password || '' }
+  } else if (p === 'shadowsocks') {
+    target.settings = { method: target.settings?.method || 'aes-128-gcm', password: target.settings?.password || '', uot: !!target.settings?.uot }
   }
+  const d = defaultConfig.streamSettings
+  target.streamSettings = target.streamSettings || {}
+  for (const k of Object.keys(d)) {
+    if (target.streamSettings[k] === undefined) target.streamSettings[k] = clone(d[k])
+  }
+  target.mux = target.mux || clone(defaultConfig.mux)
+}
+function ensureFormByProtocol() { ensureByProtocol(form) }
+function ensureDraftByProtocol() { ensureByProtocol(draft) }
+
+function currentConfig() {
+  ensureFormByProtocol()
+  const cfg = clone(form)
+  const alpn = cfg.streamSettings?.tlsSettings?.alpn
+  if (typeof alpn === 'string') {
+    cfg.streamSettings.tlsSettings.alpn = alpn.split(',').map((s: string) => s.trim()).filter(Boolean)
+  }
+  return cfg
 }
 
 async function doParse() {
   parseMsg.value = null
   parseWarnings.value = []
-  validation.value = null
   const link = parseInput.value.trim()
   if (!link) {
     parseMsg.value = { type: 'error', text: '请先粘贴分享链接。' }
@@ -174,9 +206,11 @@ async function doParse() {
       parseMsg.value = { type: 'error', text: res?.error || '链接解析失败' }
       return
     }
-    applyConfigToForm(res.config)
+    for (const k of Object.keys(draft)) delete draft[k]
+    Object.assign(draft, clone(res.config))
+    ensureDraftByProtocol()
     parseWarnings.value = res.warnings || []
-    parseMsg.value = { type: parseWarnings.value.length ? 'warn' : 'ok', text: parseWarnings.value.length ? '解析成功，但有一些提示需要确认。' : '解析成功，已填充表单。' }
+    parseMsg.value = { type: parseWarnings.value.length ? 'warn' : 'ok', text: parseWarnings.value.length ? '解析成功，请确认后保存。' : '解析成功，请点击“保存节点”应用。' }
   } catch (e: any) {
     parseMsg.value = { type: 'error', text: e?.message || String(e) }
   } finally {
@@ -184,417 +218,422 @@ async function doParse() {
   }
 }
 
-function currentConfig() {
-  normalizeFormByProtocol()
-  const cfg = clone(form)
+async function doValidateDraft() {
+  ensureDraftByProtocol()
+  const cfg = clone(draft)
   const alpn = cfg.streamSettings?.tlsSettings?.alpn
   if (typeof alpn === 'string') {
     cfg.streamSettings.tlsSettings.alpn = alpn.split(',').map((s: string) => s.trim()).filter(Boolean)
   }
-  return cfg
-}
-
-async function doValidate() {
-  busy.value = true
-  validation.value = null
   try {
-    const res = await validateConfig(currentConfig())
-    validation.value = res
+    const res = await validateConfig(cfg)
+    if (res.ok) {
+      validationMsg.value = { ok: true, text: '配置校验通过（尚未保存）' }
+    } else {
+      validationMsg.value = { ok: false, text: `校验失败：${(res.errors || []).join('; ')}` }
+    }
   } catch (e: any) {
-    validation.value = { ok: false, errors: [e?.message || String(e)], warnings: [] }
-  } finally {
-    busy.value = false
+    validationMsg.value = { ok: false, text: e?.message || String(e) }
   }
 }
 
-async function doGenerate() {
-  busy.value = true
-  generatedConfig.value = null
-  try {
-    const res = await generateConfig(currentConfig())
-    generatedConfig.value = res
-  } catch (e: any) {
-    generatedConfig.value = { ok: false, error: e?.message || String(e) }
-  } finally {
-    busy.value = false
+function resetProgress() {
+  latency.value = null
+  jitter.value = null
+  speedMbps.value = 0
+  speedMbpsPeak.value = 0
+  bytesDone.value = 0
+  totalBytes.value = null
+  elapsedMs.value = 0
+  progressPercent.value = 0
+  phase.value = 'idle'
+  phaseText.value = '准备就绪，点击“开始测速”'
+  errorMsg.value = ''
+  result.value = null
+}
+
+function handleEvent(evt: AnyObj) {
+  if (evt.type === 'stage') {
+    phase.value = evt.stage === 'starting_xray' ? 'starting' : evt.stage === 'latency' ? 'latency' : evt.stage === 'download' ? 'download' : phase.value
+    phaseText.value = evt.message || '测速进行中...'
+  } else if (evt.type === 'latency_sample') {
+    phase.value = 'latency'
+    phaseText.value = `连通性 / 延迟测试中（${evt.index}/${evt.total}）...`
+  } else if (evt.type === 'latency_done') {
+    const l = evt.latencyMs?.avg
+    latency.value = typeof l === 'number' ? l : null
+    const samples = evt.latencyMs?.samples || []
+    if (samples.length >= 2) {
+      jitter.value = Math.max(...samples) - Math.min(...samples)
+    }
+  } else if (evt.type === 'download_progress') {
+    phase.value = 'download'
+    phaseText.value = '下载测速中...'
+    speedMbps.value = Number(evt.mbps || 0)
+    speedMbpsPeak.value = Math.max(speedMbpsPeak.value, speedMbps.value)
+    bytesDone.value = Number(evt.bytes || 0)
+    totalBytes.value = evt.totalBytes == null ? null : Number(evt.totalBytes)
+    elapsedMs.value = Number(evt.elapsedMs || 0)
+    progressPercent.value = evt.percent != null
+      ? Number(evt.percent)
+      : totalBytes.value ? Math.min(100, bytesDone.value / totalBytes.value * 100) : 0
+  } else if (evt.type === 'download_done') {
+    phase.value = 'download'
+    phaseText.value = '下载完成，正在整理结果...'
+    if (evt.download?.mbps != null) speedMbps.value = Number(evt.download.mbps)
+    if (evt.download?.bytes != null) bytesDone.value = Number(evt.download.bytes)
+    if (evt.download?.totalBytes != null) totalBytes.value = Number(evt.download.totalBytes)
+    if (evt.download?.durationMs != null) elapsedMs.value = Number(evt.download.durationMs)
+    progressPercent.value = 100
+  } else if (evt.type === 'result') {
+    result.value = evt.result
+    if (!evt.result?.ok) {
+      phase.value = 'error'
+      phaseText.value = `测试失败：${evt.result?.error || '未知错误'}`
+      errorMsg.value = evt.result?.error || ''
+    } else {
+      phase.value = 'done'
+      phaseText.value = '测速完成'
+    }
   }
 }
 
-async function doTest() {
+async function startTest() {
+  if (!form.address) {
+    errorMsg.value = '请先配置节点（地址不能为空）。'
+    showNodeModal.value = true
+    return
+  }
+  if (busy.value) return
+  resetProgress()
   busy.value = true
-  testResult.value = null
+  controller.value = new AbortController()
+  phase.value = 'starting'
+  phaseText.value = '启动临时 xray 进程...'
   try {
-    const cfg = currentConfig()
-    const opt = clone(options)
+    const opt = clone(settings)
     opt.runs = Number(opt.runs)
     opt.timeoutSec = Number(opt.timeoutSec)
-    opt.downloadMaxBytes = Number(opt.downloadMaxBytes)
-    opt.downloadMaxSeconds = Number(opt.downloadMaxSeconds)
-    const res = await runTest(cfg, opt)
-    testResult.value = res
+    await runTestStream(currentConfig(), opt, handleEvent, controller.value!.signal)
   } catch (e: any) {
-    testResult.value = { ok: false, errorStage: 'REQUEST_FAILED', error: e?.message || String(e) }
+    phase.value = 'error'
+    phaseText.value = '测速请求失败'
+    errorMsg.value = e?.message || String(e)
   } finally {
     busy.value = false
+    controller.value = null
+    if (phase.value === 'done') {
+      phaseText.value = '测速完成'
+    }
   }
 }
 
-function pretty(v: any) {
-  return JSON.stringify(v, null, 2)
+function cancelTest() {
+  controller.value?.abort()
+  errorMsg.value = '已取消测速'
+  phase.value = 'error'
+  phaseText.value = '已取消'
 }
 
-const statusBadge = computed(() => {
-  if (!healthInfo.value) return { text: '后端未连接', cls: 'warn' }
-  return { text: healthInfo.value.xrayVersion ? `xray: ${healthInfo.value.xrayVersion}` : '后端已连接', cls: 'ok' }
-})
-
-const tlsEnabled = computed(() => ['tls', 'reality'].includes(form.streamSettings?.security))
-
-const alpnText = computed({
-  get() {
-    const v = form.streamSettings?.tlsSettings?.alpn
-    if (Array.isArray(v)) return v.join(',')
-    return v || ''
-  },
-  set(v: string) {
-    form.streamSettings.tlsSettings.alpn = v
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
+onMounted(async () => {
+  ensureFormByProtocol()
+  const [s, h] = await Promise.allSettled([getSchemas(), health()])
+  if (s.status === 'fulfilled') {
+    schemas.value = s.value
+    if (s.value?.defaults?.options?.downloadUrl && !localStorage.getItem(STORAGE_SETTINGS)) {
+      Object.assign(settings, clone(s.value.defaults.options))
+    }
   }
-})
-
-onMounted(() => {
-  loadInitial()
+  if (h.status === 'fulfilled') healthInfo.value = h.value
 })
 </script>
 
 <template>
-  <div class="container">
-    <div class="header">
-      <div class="title">
-        <h1>Xray Web Tester</h1>
-        <p>临时配置代理节点并测试连通性 / 延迟 / 下载速度（不保存任何数据）</p>
+  <div class="page">
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-mark"></div>
+        <div>
+          <h1>Xray Web Tester</h1>
+          <p>临时节点测速 · 不保存服务器数据</p>
+        </div>
       </div>
-      <div class="badges">
-        <span class="badge" :class="statusBadge.cls">{{ statusBadge.text }}</span>
-        <span class="badge warn">临时模式：刷新即清空</span>
+      <div class="top-actions">
+        <span class="badge" :class="healthInfo?.xrayVersion ? 'ok' : 'warn'">
+          {{ healthInfo?.xrayVersion ? healthInfo.xrayVersion : '后端未连接' }}
+        </span>
+        <button class="btn icon-btn" @click="openNodeModal">⚙ 配置节点</button>
+        <button class="btn icon-btn" @click="showSettingsModal = true">⚙ 设置</button>
       </div>
     </div>
 
-    <div class="grid">
-      <div class="stack">
-        <div class="card">
-          <div class="card-hd">
-            <h2>1. 分享链接导入（可选）</h2>
-            <span class="subtle">支持 vmess:// vless:// trojan:// ss://</span>
-          </div>
-          <div class="card-bd">
-            <div class="field full">
-              <label>分享链接</label>
-              <textarea v-model="parseInput" placeholder="粘贴 vmess:// / vless:// / trojan:// / ss:// 链接"></textarea>
-            </div>
-            <div class="actions">
-              <button class="primary" :disabled="busy" @click="doParse">解析并填充</button>
-              <button class="ghost" :disabled="busy" @click="parseInput=''; parseMsg=null; parseWarnings=[]">清空链接</button>
-            </div>
-            <div v-if="parseMsg" class="msg" :class="parseMsg.type" style="margin-top:12px;">{{ parseMsg.text }}</div>
-            <div v-if="parseWarnings.length" class="msg warn" style="margin-top:10px;">
-              <div style="font-weight:600; margin-bottom:6px;">解析提示</div>
-              <ul style="margin:0; padding-left:18px;">
-                <li v-for="(w, i) in parseWarnings" :key="i">{{ w }}</li>
-              </ul>
-            </div>
-          </div>
+    <div class="main">
+      <section class="panel">
+        <div class="panel-hd">
+          <h2>实时测速</h2>
+          <span class="badge" :class="phase === 'error' ? 'err' : phase === 'done' ? 'ok' : phaseLive ? 'ok' : ''">
+            <span class="dot" :class="{ live: phaseLive }"></span>
+            {{ phase === 'idle' ? '待机' : phase === 'starting' ? '启动中' : phase === 'latency' ? '延迟' : phase === 'download' ? '下载' : phase === 'done' ? '完成' : '错误' }}
+          </span>
         </div>
-
-        <div class="card">
-          <div class="card-hd">
-            <h2>2. 节点配置</h2>
-            <span class="subtle">手动填写或使用上方解析结果</span>
-          </div>
-          <div class="card-bd">
-            <div class="row">
-              <div class="field third">
-                <label>协议</label>
-                <select v-model="form.protocol" @change="onProtocolChange">
-                  <option v-for="p in (schemas?.protocols || [{value:'vmess',label:'VMess'},{value:'vless',label:'VLESS'},{value:'trojan',label:'Trojan'},{value:'shadowsocks',label:'Shadowsocks'}])" :key="p.value" :value="p.value">{{ p.label }}</option>
-                </select>
-              </div>
-              <div class="field third">
-                <label>地址 (Host / IP)</label>
-                <input v-model="form.address" type="text" placeholder="example.com" />
-              </div>
-              <div class="field quarter">
-                <label>端口</label>
-                <input v-model.number="form.port" type="number" min="1" max="65535" placeholder="443" />
-              </div>
-              <div class="field quarter">
-                <label>备注（仅页面显示）</label>
-                <input v-model="form.name" type="text" placeholder="可选" />
+        <div class="panel-bd">
+          <div class="gauge-wrap">
+            <div class="gauge" :style="{ '--pct': gaugePct }">
+              <div class="gauge-inner">
+                <div class="speed-value">{{ speedMbps.toFixed(1) }}</div>
+                <div class="speed-unit">Mbps</div>
+                <div class="speed-label">Download Speed</div>
               </div>
             </div>
-
-            <div class="hr"></div>
-            <div class="section-title">协议参数</div>
-            <div class="row" v-if="protocol === 'vless'">
-              <div class="field third"><label>UUID</label><input v-model="form.settings.id" type="text" placeholder="UUID" /></div>
-              <div class="field third"><label>Encryption</label><input v-model="form.settings.encryption" type="text" placeholder="none" /></div>
-              <div class="field third"><label>Flow（可选）</label><input v-model="form.settings.flow" type="text" placeholder="xtls-rprx-vision" /></div>
-            </div>
-            <div class="row" v-else-if="protocol === 'vmess'">
-              <div class="field third"><label>UUID</label><input v-model="form.settings.id" type="text" placeholder="UUID" /></div>
-              <div class="field quarter"><label>AlterID</label><input v-model.number="form.settings.alterId" type="number" min="0" max="65535" /></div>
-              <div class="field third">
-                <label>Security</label>
-                <select v-model="form.settings.security">
-                  <option v-for="s in (schemas?.vmessSecurities || ['auto','aes-128-gcm','chacha20-poly1305','none','zero'])" :key="s" :value="s">{{ s }}</option>
-                </select>
-              </div>
-            </div>
-            <div class="row" v-else-if="protocol === 'trojan'">
-              <div class="field full"><label>Password</label><input v-model="form.settings.password" type="text" placeholder="密码" /></div>
-            </div>
-            <div class="row" v-else-if="protocol === 'shadowsocks'">
-              <div class="field third">
-                <label>Method</label>
-                <select v-model="form.settings.method">
-                  <option v-for="m in (schemas?.ssMethods || ['aes-128-gcm','aes-256-gcm','chacha20-ietf-poly1305','2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm','2022-blake3-chacha20-poly1305','none'])" :key="m" :value="m">{{ m }}</option>
-                </select>
-              </div>
-              <div class="field third"><label>Password</label><input v-model="form.settings.password" type="text" placeholder="密码" /></div>
-              <div class="field quarter" style="display:flex; align-items:flex-end;">
-                <label class="inline" style="margin:0;"><input type="checkbox" v-model="form.settings.uot" /> <span>UDP over TCP (uot)</span></label>
-              </div>
-            </div>
-
-            <div class="hr"></div>
-            <div class="section-title">传输与安全</div>
-            <div class="row">
-              <div class="field third">
-                <label>传输 (Network)</label>
-                <select v-model="form.streamSettings.network">
-                  <option v-for="n in (schemas?.networks || [{value:'tcp',label:'TCP'},{value:'ws',label:'WebSocket'},{value:'grpc',label:'gRPC'},{value:'httpupgrade',label:'HTTPUpgrade'},{value:'xhttp',label:'XHTTP'}])" :key="n.value" :value="n.value">{{ n.label }}</option>
-                </select>
-              </div>
-              <div class="field third">
-                <label>安全 (Security)</label>
-                <select v-model="form.streamSettings.security">
-                  <option v-for="s in (schemas?.securities || [{value:'none',label:'None'},{value:'tls',label:'TLS'},{value:'reality',label:'REALITY'}])" :key="s.value" :value="s.value">{{ s.label }}</option>
-                </select>
-              </div>
-              <div class="field third" style="display:flex; align-items:flex-end;">
-                <label class="inline" style="margin:0;"><input type="checkbox" v-model="form.mux.enabled" /> <span>启用 Mux（通常测速不需要）</span></label>
-              </div>
-            </div>
-
-            <div class="row" v-if="network === 'ws'" style="margin-top:10px;">
-              <div class="field third"><label>WS Path</label><input v-model="form.streamSettings.wsSettings.path" type="text" placeholder="/" /></div>
-              <div class="field third"><label>WS Host</label><input v-model="form.streamSettings.wsSettings.host" type="text" placeholder="example.com" /></div>
-            </div>
-            <div class="row" v-if="network === 'grpc'" style="margin-top:10px;">
-              <div class="field third"><label>gRPC serviceName</label><input v-model="form.streamSettings.grpcSettings.serviceName" type="text" placeholder="serviceName" /></div>
-              <div class="field third"><label>gRPC authority（可选）</label><input v-model="form.streamSettings.grpcSettings.authority" type="text" placeholder="" /></div>
-              <div class="field third" style="display:flex; align-items:flex-end;">
-                <label class="inline" style="margin:0;"><input type="checkbox" v-model="form.streamSettings.grpcSettings.multiMode" /> <span>multiMode</span></label>
-              </div>
-            </div>
-            <div class="row" v-if="network === 'httpupgrade'" style="margin-top:10px;">
-              <div class="field third"><label>HTTPUpgrade Path</label><input v-model="form.streamSettings.httpupgradeSettings.path" type="text" placeholder="/" /></div>
-              <div class="field third"><label>HTTPUpgrade Host</label><input v-model="form.streamSettings.httpupgradeSettings.host" type="text" placeholder="" /></div>
-            </div>
-            <div class="row" v-if="network === 'xhttp'" style="margin-top:10px;">
-              <div class="field third"><label>XHTTP Path</label><input v-model="form.streamSettings.xhttpSettings.path" type="text" placeholder="/" /></div>
-              <div class="field third"><label>XHTTP Host</label><input v-model="form.streamSettings.xhttpSettings.host" type="text" placeholder="" /></div>
-              <div class="field third"><label>XHTTP Mode（可选）</label><input v-model="form.streamSettings.xhttpSettings.mode" type="text" placeholder="auto/packet-up/stream-up" /></div>
-            </div>
-
-            <div v-if="security === 'tls'" class="row" style="margin-top:10px;">
-              <div class="field third"><label>TLS SNI (serverName)</label><input v-model="form.streamSettings.tlsSettings.serverName" type="text" placeholder="example.com" /></div>
-              <div class="field third"><label>TLS Fingerprint（可选）</label><input v-model="form.streamSettings.tlsSettings.fingerprint" type="text" placeholder="chrome" /></div>
-              <div class="field third"><label>ALPN（逗号分隔）</label><input v-model="alpnText" type="text" placeholder="h2,http/1.1" /></div>
-              <div class="field full">
-                <label class="inline"><input type="checkbox" v-model="form.streamSettings.tlsSettings.allowInsecure" /> <span>允许不安全证书（allowInsecure，仅测试用途）</span></label>
-              </div>
-            </div>
-
-            <div v-if="security === 'reality'" class="row" style="margin-top:10px;">
-              <div class="field third"><label>REALITY serverName (SNI)</label><input v-model="form.streamSettings.realitySettings.serverName" type="text" placeholder="www.microsoft.com" /></div>
-              <div class="field third"><label>REALITY Public Key</label><input v-model="form.streamSettings.realitySettings.publicKey" type="text" placeholder="pbk" /></div>
-              <div class="field quarter"><label>Short ID</label><input v-model="form.streamSettings.realitySettings.shortId" type="text" placeholder="" /></div>
-              <div class="field quarter"><label>Fingerprint</label><input v-model="form.streamSettings.realitySettings.fingerprint" type="text" placeholder="chrome" /></div>
-              <div class="field full"><label>spiderX</label><input v-model="form.streamSettings.realitySettings.spiderX" type="text" placeholder="/" /></div>
-            </div>
-
-            <div class="hr"></div>
-            <div class="section-title">测试选项（临时）</div>
-            <div class="row">
-              <div class="field third"><label>连通性 URL</label><input v-model="options.connectivityUrl" type="text" /></div>
-              <div class="field third"><label>下载测速 URL</label><input v-model="options.downloadUrl" type="text" /></div>
-              <div class="field quarter"><label>延迟采样次数</label><input v-model.number="options.runs" type="number" min="1" max="10" /></div>
-              <div class="field quarter"><label>总超时（秒）</label><input v-model.number="options.timeoutSec" type="number" min="5" max="120" /></div>
-              <div class="field quarter"><label>下载上限（字节）</label><input v-model.number="options.downloadMaxBytes" type="number" min="1024" /></div>
-              <div class="field quarter"><label>下载最长（秒）</label><input v-model.number="options.downloadMaxSeconds" type="number" min="2" max="60" /></div>
-              <div class="field quarter">
-                <label>xray 日志级别</label>
-                <select v-model="options.logLevel">
-                  <option value="warning">warning</option>
-                  <option value="info">info</option>
-                  <option value="debug">debug</option>
-                  <option value="error">error</option>
-                </select>
-              </div>
-              <div class="field quarter" style="display:flex; align-items:flex-end;">
-                <label class="inline" style="margin:0;"><input type="checkbox" v-model="options.includeUpload" /> <span>测试上传（MVP占位）</span></label>
-              </div>
-            </div>
-
-            <div class="actions">
-              <button :disabled="busy" @click="doValidate">校验配置</button>
-              <button :disabled="busy" @click="doGenerate">生成 xray JSON</button>
-              <button class="primary" :disabled="busy" @click="doTest">{{ busy ? '测试中...' : '开始测试' }}</button>
-              <button class="ghost" :disabled="busy" @click="resetAll">清空表单</button>
-            </div>
-
-            <div v-if="validation" class="msg" :class="validation.ok ? 'ok' : 'error'" style="margin-top:12px;">
-              <div style="font-weight:600; margin-bottom:6px;">{{ validation.ok ? '配置校验通过' : '配置校验失败' }}</div>
-              <div v-if="validation.errors?.length">
-                <ul style="margin:0; padding-left:18px;">
-                  <li v-for="(e,i) in validation.errors" :key="i">{{ e }}</li>
-                </ul>
-              </div>
-              <div v-if="validation.warnings?.length" style="margin-top:8px; color:#ffe8b8;">
-                <div style="font-weight:600; margin-bottom:4px;">Warnings</div>
-                <ul style="margin:0; padding-left:18px;">
-                  <li v-for="(w,i) in validation.warnings" :key="'vw'+i">{{ w }}</li>
-                </ul>
-              </div>
+            <div class="phase-pill">
+              <span class="dot" :class="{ live: phaseLive }"></span>
+              {{ phaseText }}
             </div>
           </div>
+
+          <div class="progress-block">
+            <div class="progress-meta">
+              <span>下载进度</span>
+              <span>{{ progressPercent.toFixed(1) }}%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-bar" :style="{ width: progressPercent + '%' }"></div>
+            </div>
+            <div class="progress-sub">
+              <span>{{ fmtBytes(bytesDone) }} / {{ totalBytes == null ? '未知大小' : fmtBytes(totalBytes) }}</span>
+              <span>{{ elapsedMs }} ms</span>
+            </div>
+          </div>
+
+          <div class="stats">
+            <div class="stat">
+              <div class="k">延迟</div>
+              <div class="v">{{ latency == null ? '-' : latency.toFixed(0) }}</div>
+              <div class="s">ms · 平均</div>
+            </div>
+            <div class="stat">
+              <div class="k">抖动</div>
+              <div class="v">{{ jitter == null ? '-' : jitter.toFixed(0) }}</div>
+              <div class="s">ms · max-min</div>
+            </div>
+            <div class="stat">
+              <div class="k">峰值速度</div>
+              <div class="v">{{ speedMbpsPeak.toFixed(1) }}</div>
+              <div class="s">Mbps</div>
+            </div>
+          </div>
+
+          <div class="hero-actions">
+            <button class="btn primary" :disabled="busy" @click="startTest">{{ busy ? '测速中...' : '开始测速' }}</button>
+            <button class="btn" :disabled="!busy" @click="cancelTest">取消</button>
+          </div>
+
+          <div v-if="errorMsg" class="msg error" style="margin-top:14px;">{{ errorMsg }}</div>
+
+          <details v-if="result" class="log-box">
+            <summary class="small" style="cursor:pointer;">查看详细结果与 xray 日志</summary>
+            <div v-if="result.warnings?.length" class="msg warn" style="margin-top:10px;">
+              <div v-for="(w, i) in result.warnings" :key="i">{{ w }}</div>
+            </div>
+            <pre class="code" style="margin-top:10px;">{{ pretty(result) }}</pre>
+          </details>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-hd">
+          <h2>当前测试节点</h2>
+          <button class="btn ghost" @click="openNodeModal">编辑</button>
+        </div>
+        <div class="panel-bd node-card">
+          <div class="node-row">
+            <span class="k">名称</span>
+            <span class="v">{{ form.name || '(未命名)' }}</span>
+          </div>
+          <div class="node-row">
+            <span class="k">协议</span>
+            <span class="v">{{ protocolLabel }}</span>
+          </div>
+          <div class="node-row">
+            <span class="k">地址</span>
+            <span class="v">{{ form.address || '-' }}:{{ form.port }}</span>
+          </div>
+          <div class="node-row">
+            <span class="k">传输</span>
+            <span class="v">{{ networkLabel }}</span>
+          </div>
+          <div class="node-row">
+            <span class="k">安全</span>
+            <span class="v">{{ securityLabel }}</span>
+          </div>
+          <div class="node-row">
+            <span class="k">配置状态</span>
+            <span class="v">
+              <span class="badge" :class="nodeConfigured ? 'ok' : 'warn'">{{ nodeConfigured ? '已配置' : '待完善' }}</span>
+            </span>
+          </div>
+          <div class="hr"></div>
+          <div class="small">
+            节点配置与测速设置保存在此浏览器中，刷新后自动恢复；不会上传到服务器。
+          </div>
+          <button class="btn ghost" @click="resetAll">清除本地保存</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="footer-note">临时模式：测试进程与配置仅在本次请求中存在 · 测速结果仅供估算参考</div>
+
+    <!-- node config modal -->
+    <div v-if="showNodeModal" class="modal-mask" @click.self="showNodeModal = false">
+      <div class="modal">
+        <div class="modal-hd">
+          <h3>配置测试节点</h3>
+          <button class="btn ghost" @click="showNodeModal = false">✕ 关闭</button>
+        </div>
+        <div class="modal-bd">
+          <div class="section-title">分享链接导入</div>
+          <div class="grid">
+            <div class="field full">
+              <label>vmess:// / vless:// / trojan:// / ss://</label>
+              <textarea v-model="parseInput" placeholder="粘贴分享链接"></textarea>
+            </div>
+          </div>
+          <div style="display:flex; gap:10px; margin-top:10px; flex-wrap:wrap;">
+            <button class="btn" :disabled="busy" @click="doParse">解析并填充</button>
+            <button class="btn ghost" :disabled="busy" @click="parseInput=''; parseMsg=null; parseWarnings=[]">清空链接</button>
+          </div>
+          <div v-if="parseMsg" class="msg" :class="parseMsg.type" style="margin-top:10px;">{{ parseMsg.text }}</div>
+          <div v-if="parseWarnings.length" class="msg warn" style="margin-top:8px;">
+            <div v-for="(w, i) in parseWarnings" :key="i">{{ w }}</div>
+          </div>
+
+          <div class="hr"></div>
+          <div class="section-title">节点基础</div>
+          <div class="grid">
+            <div class="field third">
+              <label>协议</label>
+              <select v-model="draft.protocol" @change="ensureDraftByProtocol">
+                <option v-for="p in (schemas?.protocols || [{value:'vmess',label:'VMess'},{value:'vless',label:'VLESS'},{value:'trojan',label:'Trojan'},{value:'shadowsocks',label:'Shadowsocks'}])" :key="p.value" :value="p.value">{{ p.label }}</option>
+              </select>
+            </div>
+            <div class="field third"><label>地址</label><input v-model="draft.address" type="text" placeholder="example.com" /></div>
+            <div class="field quarter"><label>端口</label><input v-model.number="draft.port" type="number" min="1" max="65535" /></div>
+            <div class="field quarter"><label>备注</label><input v-model="draft.name" type="text" placeholder="可选" /></div>
+          </div>
+
+          <div class="hr"></div>
+          <div class="section-title">协议参数</div>
+          <div class="grid" v-if="draft.protocol === 'vless'">
+            <div class="field third"><label>UUID</label><input v-model="draft.settings.id" type="text" /></div>
+            <div class="field third"><label>Encryption</label><input v-model="draft.settings.encryption" type="text" /></div>
+            <div class="field third"><label>Flow</label><input v-model="draft.settings.flow" type="text" /></div>
+          </div>
+          <div class="grid" v-else-if="draft.protocol === 'vmess'">
+            <div class="field third"><label>UUID</label><input v-model="draft.settings.id" type="text" /></div>
+            <div class="field quarter"><label>AlterID</label><input v-model.number="draft.settings.alterId" type="number" /></div>
+            <div class="field third">
+              <label>Security</label>
+              <select v-model="draft.settings.security">
+                <option v-for="s in (schemas?.vmessSecurities || ['auto','aes-128-gcm','chacha20-poly1305','none','zero'])" :key="s" :value="s">{{ s }}</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid" v-else-if="draft.protocol === 'trojan'">
+            <div class="field full"><label>Password</label><input v-model="draft.settings.password" type="text" /></div>
+          </div>
+          <div class="grid" v-else-if="draft.protocol === 'shadowsocks'">
+            <div class="field third">
+              <label>Method</label>
+              <select v-model="draft.settings.method">
+                <option v-for="m in (schemas?.ssMethods || ['aes-128-gcm','aes-256-gcm','chacha20-ietf-poly1305','2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm','2022-blake3-chacha20-poly1305','none'])" :key="m" :value="m">{{ m }}</option>
+              </select>
+            </div>
+            <div class="field third"><label>Password</label><input v-model="draft.settings.password" type="text" /></div>
+            <div class="field quarter"><label class="inline" style="margin-top:24px;"><input type="checkbox" v-model="draft.settings.uot" /> uot</label></div>
+          </div>
+
+          <div class="hr"></div>
+          <div class="section-title">传输与安全</div>
+          <div class="grid">
+            <div class="field third">
+              <label>传输</label>
+              <select v-model="draft.streamSettings.network">
+                <option v-for="n in (schemas?.networks || [{value:'tcp',label:'TCP'},{value:'ws',label:'WebSocket'},{value:'grpc',label:'gRPC'},{value:'httpupgrade',label:'HTTPUpgrade'},{value:'xhttp',label:'XHTTP'}])" :key="n.value" :value="n.value">{{ n.label }}</option>
+              </select>
+            </div>
+            <div class="field third">
+              <label>安全</label>
+              <select v-model="draft.streamSettings.security">
+                <option v-for="s in (schemas?.securities || [{value:'none',label:'None'},{value:'tls',label:'TLS'},{value:'reality',label:'REALITY'}])" :key="s.value" :value="s.value">{{ s.label }}</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid" v-if="draft.streamSettings.network === 'ws'" style="margin-top:10px;">
+            <div class="field third"><label>WS Path</label><input v-model="draft.streamSettings.wsSettings.path" type="text" /></div>
+            <div class="field third"><label>WS Host</label><input v-model="draft.streamSettings.wsSettings.host" type="text" /></div>
+          </div>
+          <div class="grid" v-if="draft.streamSettings.network === 'grpc'" style="margin-top:10px;">
+            <div class="field third"><label>serviceName</label><input v-model="draft.streamSettings.grpcSettings.serviceName" type="text" /></div>
+            <div class="field third"><label>authority</label><input v-model="draft.streamSettings.grpcSettings.authority" type="text" /></div>
+            <div class="field third"><label class="inline" style="margin-top:24px;"><input type="checkbox" v-model="draft.streamSettings.grpcSettings.multiMode" /> multiMode</label></div>
+          </div>
+          <div class="grid" v-if="draft.streamSettings.security === 'tls'" style="margin-top:10px;">
+            <div class="field third"><label>SNI</label><input v-model="draft.streamSettings.tlsSettings.serverName" type="text" /></div>
+            <div class="field third"><label>Fingerprint</label><input v-model="draft.streamSettings.tlsSettings.fingerprint" type="text" /></div>
+            <div class="field third"><label>ALPN</label><input v-model="draft.streamSettings.tlsSettings.alpn" type="text" /></div>
+            <div class="field full"><label class="inline"><input type="checkbox" v-model="draft.streamSettings.tlsSettings.allowInsecure" /> allowInsecure</label></div>
+          </div>
+          <div class="grid" v-if="draft.streamSettings.security === 'reality'" style="margin-top:10px;">
+            <div class="field third"><label>SNI</label><input v-model="draft.streamSettings.realitySettings.serverName" type="text" /></div>
+            <div class="field third"><label>Public Key</label><input v-model="draft.streamSettings.realitySettings.publicKey" type="text" /></div>
+            <div class="field quarter"><label>Short ID</label><input v-model="draft.streamSettings.realitySettings.shortId" type="text" /></div>
+            <div class="field quarter"><label>Fingerprint</label><input v-model="draft.streamSettings.realitySettings.fingerprint" type="text" /></div>
+          </div>
+
+          <div v-if="validationMsg" class="msg" :class="validationMsg.ok ? 'ok' : 'error'" style="margin-top:14px;">{{ validationMsg.text }}</div>
+        </div>
+        <div class="modal-ft">
+          <button class="btn ghost" @click="showNodeModal = false">取消</button>
+          <button class="btn" :disabled="busy" @click="doValidateDraft">校验</button>
+          <button class="btn primary" @click="saveConfigAndClose">保存节点</button>
         </div>
       </div>
+    </div>
 
-      <div class="stack">
-        <div class="card">
-          <div class="card-hd">
-            <h2>3. 测试结果</h2>
-            <span class="subtle">单次临时测试</span>
-          </div>
-          <div class="card-bd">
-            <div v-if="!testResult" class="small">尚未开始测试。点击“开始测试”后，这里会显示连通性、延迟、下载速度和日志。</div>
-
-            <template v-else>
-              <div class="msg" :class="testResult.ok ? 'ok' : 'error'" style="margin-bottom:12px;">
-                <div style="font-weight:600;">{{ testResult.ok ? '测试完成：节点可用' : `测试失败${testResult.errorStage ? '（' + testResult.errorStage + '）' : ''}` }}</div>
-                <div v-if="testResult.error" style="margin-top:6px;">{{ testResult.error }}</div>
-              </div>
-
-              <div class="kv" style="margin-bottom:12px;">
-                <div class="k">连通性</div>
-                <div class="v">
-                  <span v-if="testResult.connectivity?.ok">✅ 成功 (HTTP {{ testResult.connectivity.httpCode }})</span>
-                  <span v-else-if="testResult.connectivity">❌ 失败 <span v-if="testResult.connectivity.httpCode">(HTTP {{ testResult.connectivity.httpCode }})</span> <span v-if="testResult.connectivity.error"> - {{ testResult.connectivity.error }}</span></span>
-                  <span v-else>-</span>
-                </div>
-
-                <div class="k">延迟 (ms)</div>
-                <div class="v">
-                  <template v-if="testResult.latencyMs && testResult.latencyMs.avg != null">
-                    min {{ testResult.latencyMs.min }} / avg {{ testResult.latencyMs.avg }} / max {{ testResult.latencyMs.max }}
-                    <div class="small">samples: {{ (testResult.latencyMs.samples || []).join(', ') }}</div>
-                  </template>
-                  <template v-else>-</template>
-                </div>
-
-                <div class="k">下载速度</div>
-                <div class="v">
-                  <template v-if="testResult.download?.ok">
-                    {{ testResult.download.mbps }} Mbps ({{ testResult.download.mbytesPerSec }} MB/s)
-                    <div class="small">{{ testResult.download.bytes }} bytes / {{ testResult.download.durationMs }} ms <span v-if="testResult.download.capped">（达到上限提前停止）</span></div>
-                  </template>
-                  <template v-else-if="testResult.download?.error">❌ {{ testResult.download.error }}</template>
-                  <template v-else>-</template>
-                </div>
-
-                <div class="k">上传测速</div>
-                <div class="v">
-                  <template v-if="testResult.upload?.skipped">未执行（MVP 占位，默认关闭）</template>
-                  <template v-else-if="testResult.upload">{{ pretty(testResult.upload) }}</template>
-                  <template v-else>-</template>
-                </div>
-
-                <div class="k">xray 启动</div>
-                <div class="v">
-                  <template v-if="testResult.xray">
-                    {{ testResult.xray.started ? '已启动' : '未启动' }}
-                    <span v-if="testResult.xray.bootstrapMs != null"> / 启动耗时 {{ testResult.xray.bootstrapMs }} ms</span>
-                    <span v-if="testResult.xray.exitCode != null"> / exitCode {{ testResult.xray.exitCode }}</span>
-                  </template>
-                  <template v-else>-</template>
-                </div>
-
-                <div class="k">总耗时</div>
-                <div class="v">{{ testResult.durationMs != null ? (testResult.durationMs + ' ms') : '-' }}</div>
-              </div>
-
-              <div v-if="testResult.warnings?.length" class="msg warn" style="margin-bottom:12px;">
-                <div style="font-weight:600; margin-bottom:6px;">Warnings</div>
-                <ul style="margin:0; padding-left:18px;">
-                  <li v-for="(w, i) in testResult.warnings" :key="i">{{ w }}</li>
-                </ul>
-              </div>
-
-              <details>
-                <summary class="small" style="cursor:pointer; margin-bottom:8px;">查看 xray 日志尾部（已做简单脱敏）</summary>
-                <pre class="code">{{ (testResult.logTail || []).join('\n') || '(no logs)' }}</pre>
-              </details>
-
-              <details style="margin-top:10px;">
-                <summary class="small" style="cursor:pointer; margin-bottom:8px;">查看原始结果 JSON</summary>
-                <pre class="code">{{ pretty(testResult) }}</pre>
-              </details>
-            </template>
-          </div>
+    <!-- settings modal -->
+    <div v-if="showSettingsModal" class="modal-mask" @click.self="showSettingsModal = false">
+      <div class="modal sm">
+        <div class="modal-hd">
+          <h3>测速设置</h3>
+          <button class="btn ghost" @click="showSettingsModal = false">✕ 关闭</button>
         </div>
-
-        <div class="card">
-          <div class="card-hd">
-            <h2>生成的 xray 配置（预览）</h2>
-            <span class="subtle">用于调试，不会保存</span>
+        <div class="modal-bd">
+          <div class="section-title">测速目标（下载整个文件）</div>
+          <div class="grid">
+            <div class="field full">
+              <label>连通性 / 延迟测试 URL</label>
+              <input v-model="settings.connectivityUrl" type="text" />
+            </div>
+            <div class="field full">
+              <label>下载测速 URL</label>
+              <input v-model="settings.downloadUrl" type="text" />
+            </div>
+            <div class="field third"><label>延迟采样次数</label><input v-model.number="settings.runs" type="number" min="1" max="10" /></div>
+            <div class="field third">
+              <label>xray 日志级别</label>
+              <select v-model="settings.logLevel">
+                <option value="warning">warning</option>
+                <option value="info">info</option>
+                <option value="debug">debug</option>
+                <option value="error">error</option>
+              </select>
+            </div>
           </div>
-          <div class="card-bd">
-            <div v-if="!generatedConfig" class="small">点击“生成 xray JSON”后显示。</div>
-            <template v-else>
-              <div v-if="generatedConfig.ok === false" class="msg error" style="margin-bottom:10px;">
-                {{ generatedConfig.error || '生成失败' }}
-                <div v-if="generatedConfig.errors?.length" style="margin-top:8px;">
-                  <ul style="margin:0; padding-left:18px;"><li v-for="(e,i) in generatedConfig.errors" :key="i">{{ e }}</li></ul>
-                </div>
-              </div>
-              <details open>
-                <summary class="small" style="cursor:pointer; margin-bottom:8px;">脱敏配置（展示用）</summary>
-                <pre class="code">{{ pretty(generatedConfig.xrayConfigRedacted || generatedConfig) }}</pre>
-              </details>
-              <details style="margin-top:10px;">
-                <summary class="small" style="cursor:pointer; margin-bottom:8px;">原始配置（仅本地调试，含敏感字段）</summary>
-                <pre class="code">{{ pretty(generatedConfig.xrayConfig || generatedConfig) }}</pre>
-              </details>
-            </template>
-          </div>
+          <div class="msg warn" style="margin-top:14px;">默认下载目标：<code>http://cachefly.cachefly.net/100mb.test</code>。测速会下载完整个文件，不限制最大数据量；进程与配置不会保存。</div>
         </div>
-
-        <div class="card">
-          <div class="card-hd">
-            <h2>说明</h2>
-          </div>
-          <div class="card-bd small">
-            <ul style="margin:0; padding-left:18px; line-height:1.7;">
-              <li>本工具以 xray-core 客户端身份临时连接你填写的节点，仅用于测试。</li>
-              <li>不保存节点配置、测试历史、日志；页面刷新或容器重启即清空。</li>
-              <li>速度结果受测试 URL、目标线路、容器网络环境影响，仅供参考。</li>
-              <li>请勿将本服务暴露到公网未授权访问环境。</li>
-            </ul>
-          </div>
+        <div class="modal-ft">
+          <button class="btn ghost" @click="showSettingsModal = false">取消</button>
+          <button class="btn primary" @click="saveSettingsAndClose">保存设置</button>
         </div>
       </div>
     </div>

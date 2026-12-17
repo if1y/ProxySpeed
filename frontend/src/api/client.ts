@@ -51,6 +51,58 @@ export function runTest(config: any, options: any) {
   })
 }
 
+export async function runTestStream(
+  config: any,
+  options: any,
+  onEvent: (evt: any) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch('/api/test/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config, options }),
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    const text = await res.text().catch(() => '')
+    throw new Error(text || `HTTP ${res.status}`)
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    // Parse SSE frames separated by \n\n
+    let idx: number
+    while ((idx = buffer.indexOf('\n\n')) !== -1) {
+      const frame = buffer.slice(0, idx)
+      buffer = buffer.slice(idx + 2)
+      const lines = frame.split('\n')
+      for (const line of lines) {
+        if (line.startsWith('data:')) {
+          const data = line.slice(5).trimStart()
+          if (!data) continue
+          try {
+            onEvent(JSON.parse(data))
+          } catch {
+            // ignore malformed frame
+          }
+        }
+      }
+    }
+  }
+  // flush remaining
+  const tail = buffer.trim()
+  if (tail.startsWith('data:')) {
+    const data = tail.slice(5).trim()
+    if (data) {
+      try { onEvent(JSON.parse(data)) } catch {}
+    }
+  }
+}
+
 export function health() {
   return request<any>('/api/health')
 }
