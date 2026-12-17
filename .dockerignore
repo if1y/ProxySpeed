@@ -1,0 +1,15 @@
+.git
+.gitignore
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.venv
+**/venv
+frontend/node_modules
+frontend/dist
+*.md
+!README.md
+scripts/*.local.sh
+/tmp
